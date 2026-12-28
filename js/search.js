@@ -1,601 +1,285 @@
-// Search Functionality for Hugo Site
+/* Search for /search/. tools/search_index.py writes both files this reads.
+   pages.json names every page and is enough to answer a first query.
+   words.json says which pages use a word, and arrives a moment later. */
+(() => {
+  const PAGES = "/search/pages.json";
+  const WORDS = "/search/words.json";
+  const STEP = 10;
 
-(function() {
-  let searchIndex = null;
-  let fuse = null;
-  let indexPromise = null;
-  let searchVersion = 0;
-  const indexUrl = document.currentScript.dataset.indexUrl;
+  // Keep in step with words() in tools/search_index.py.
+  function split(text) {
+    const plain = text.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "")
+      .replaceAll("c++", "cpp").replaceAll("’", "'").replace(/'s(?![\p{L}\p{N}_])/gu, "").replaceAll("'", "");
+    return (plain.match(/[\p{L}\p{N}]+/gu) || []).map(singular);
+  }
 
-  // Initialize search when DOM is ready
-  document.addEventListener('DOMContentLoaded', function() {
-    setupSearchListeners();
-  });
+  function singular(word) {
+    if (word.length > 4 && word.endsWith("ies")) return word.slice(0, -3) + "y";
+    if (word.length > 3 && word.endsWith("s") && !"sui".includes(word.at(-2))) return word.slice(0, -1);
+    return word;
+  }
 
-  // Load search index
-  function loadSearchIndex() {
-    if (indexPromise) return indexPromise;
-    indexPromise = (async () => {
-      const response = await fetch(indexUrl);
-      if (!response.ok) throw new Error(`Search index request failed: ${response.status}`);
-      searchIndex = await response.json();
+  // One bit for each letter a word uses. Two words a typo apart cannot differ by many.
+  const letters = word => [...word].reduce((bits, c) => bits | (1 << (c.charCodeAt(0) % 32)), 0);
+  function differ(a, b) {
+    let bits = a ^ b, count = 0;
+    for (; bits; bits &= bits - 1) count++;
+    return count;
+  }
 
-      // Initialize Fuse.js for fuzzy search
-      const fuseOptions = {
-        keys: [
-          { name: 'title', weight: 0.8 },
-          { name: 'content', weight: 0.5 },
-          { name: 'tags', weight: 0.3 },
-          { name: 'categories', weight: 0.3 }
-        ],
-        threshold: 0.3,
-        includeScore: true,
-        includeMatches: true,
-        minMatchCharLength: 2,
-        useExtendedSearch: true
+  // Letters added, dropped, changed or swapped with a neighbor. Stops counting above the limit.
+  function typos(a, b, limit) {
+    let older = [], last = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const row = [i];
+      for (let j = 1; j <= b.length; j++) {
+        row[j] = Math.min(last[j] + 1, row[j - 1] + 1, last[j - 1] + (a[i - 1] !== b[j - 1]));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) row[j] = Math.min(row[j], older[j - 2] + 1);
+      }
+      if (Math.min(...row) > limit) return limit + 1;
+      [older, last] = [last, row];
+    }
+    return last[b.length];
+  }
+
+  const IN = { title: 8, tag: 4, summary: 2.5, often: 2, once: 1 };
+
+  function engine({ pages, sections, stop, edition }) {
+    const skip = new Set(stop);
+    const vocabulary = new Map(); // word -> Map(page number -> weight of the best places it appears)
+    const titles = pages.map(page => split(page.title));
+    const names = titles.map(words => words.join(" "));
+    const summaries = pages.map(page => split(page.description || "").join(" "));
+    const tags = pages.map(page => new Set((page.tags || []).map(tag => split(tag).join(" "))));
+
+    function put(word, number, weight) {
+      let found = vocabulary.get(word);
+      if (!found) vocabulary.set(word, found = new Map());
+      found.set(number, (found.get(number) || 0) + weight);
+    }
+    pages.forEach((page, number) => {
+      const add = (text, weight) => { for (const word of new Set(split(text))) put(word, number, weight); };
+      add(page.title, IN.title);
+      add([...(page.tags || []), page.parent || "", (page.date || "").slice(0, 4)].join(" "), IN.tag);
+      add(page.description || "", IN.summary);
+    });
+
+    function addWords(body) {
+      if (body.edition !== edition) return false; // The site changed between the two downloads.
+      for (const [word, postings] of Object.entries(body.words)) {
+        let number = 0;
+        for (const posting of postings) {
+          number += posting >> 1;
+          put(word, number, posting & 1 ? IN.often : IN.once);
+        }
+      }
+      return true;
+    }
+
+    // Pages for one typed word: the word itself, longer words it begins, or its likely spelling.
+    let guessed = false;
+    function lookup(word, guess) {
+      const best = new Map();
+      const take = (known, factor) => {
+        const rarity = Math.log(1 + pages.length / vocabulary.get(known).size);
+        for (const [number, weight] of vocabulary.get(known)) {
+          best.set(number, Math.max(best.get(number) || 0, weight * rarity * factor));
+        }
       };
-
-      // Check if Fuse.js is available, if not use simple search
-      if (typeof Fuse !== 'undefined') {
-        fuse = new Fuse(searchIndex, fuseOptions);
-      }
-    })().catch(error => {
-      indexPromise = null;
-      throw error;
-    });
-    return indexPromise;
-  }
-
-  // Load search from URL parameters
-  function loadFromURL() {
-    const params = new URLSearchParams(window.location.search);
-    const searchInput = document.getElementById('search-input');
-
-    if (params.has('q') && searchInput) {
-      const query = params.get('q');
-      searchInput.value = query;
-      if (query.length >= 2) {
-        performSearch(query);
-      }
-    }
-  }
-
-  // Update URL with search query
-  function updateURL(query) {
-    const params = new URLSearchParams(window.location.search);
-
-    if (query && query.length >= 2) {
-      params.set('q', query);
-    } else {
-      params.delete('q');
-    }
-
-    const newURL = params.toString()
-      ? `${window.location.pathname}?${params.toString()}`
-      : window.location.pathname;
-
-    window.history.replaceState({}, '', newURL);
-  }
-
-  // Setup search event listeners
-  function setupSearchListeners() {
-    const searchInput = document.getElementById('search-input');
-    const searchResults = document.getElementById('search-results');
-
-    if (!searchInput || !searchResults) return;
-
-    let debounceTimer;
-
-    // Search on input with debouncing
-    searchInput.addEventListener('input', function(e) {
-      clearTimeout(debounceTimer);
-      const query = e.target.value.trim();
-
-      if (query.length < 2) {
-        searchVersion++;
-        searchResults.innerHTML = '';
-        updateURL('');
-        return;
-      }
-
-      // Show loading state
-      searchResults.innerHTML = '<div class="search-loading"><div class="loading-spinner"></div> Searching...</div>';
-
-      debounceTimer = setTimeout(() => {
-        performSearch(query);
-        updateURL(query);
-      }, 300);
-    });
-
-    // Load from URL on page load
-    loadFromURL();
-
-    // Handle keyboard navigation
-    searchInput.addEventListener('keydown', function(e) {
-      const results = searchResults.querySelectorAll('.search-result');
-      const activeResult = searchResults.querySelector('.search-result.active');
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        navigateResults(results, activeResult, 'next');
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        navigateResults(results, activeResult, 'prev');
-      } else if (e.key === 'Enter' && activeResult) {
-        e.preventDefault();
-        window.location.href = activeResult.dataset.url;
-      }
-    });
-
-    // Keyboard shortcut to open search (Ctrl/Cmd + K)
-    document.addEventListener('keydown', function(e) {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-        e.preventDefault();
-        openSearch();
-      }
-    });
-  }
-
-  // Perform search
-  async function performSearch(query) {
-    const searchResults = document.getElementById('search-results');
-    if (!searchResults) return;
-    const version = ++searchVersion;
-    const status = document.getElementById('search-status');
-    if (query.length < 2) {
-      searchResults.innerHTML = '';
-      if (status) status.textContent = 'Type at least 2 characters to search';
-      return;
-    }
-
-    if (status) status.textContent = 'Searching…';
-    try {
-      await loadSearchIndex();
-    } catch (error) {
-      if (version !== searchVersion) return;
-      searchResults.innerHTML = '<div class="search-error">Search unavailable. Please try again.</div>';
-      if (status) status.textContent = 'Search unavailable. Please try again.';
-      return;
-    }
-    if (version !== searchVersion) return;
-
-    let results;
-
-    if (fuse) {
-      // Use Fuse.js for fuzzy search
-      results = fuse.search(query).map(result => ({
-        item: result.item,
-        score: result.score,
-        matches: result.matches
-      }));
-    } else {
-      // Fallback to simple search
-      results = simpleSearch(query);
-    }
-
-    displayResults(results, query);
-    if (status) status.textContent = `Found ${Math.min(results.length, 10)} results`;
-  }
-
-  // Simple search fallback
-  function simpleSearch(query) {
-    const queryLower = query.toLowerCase();
-    const results = [];
-
-    searchIndex.forEach(item => {
-      let score = 0;
-      const titleMatch = item.title.toLowerCase().includes(queryLower);
-      const contentMatch = item.content.toLowerCase().includes(queryLower);
-      const tagMatch = item.tags && item.tags.some(tag => tag.toLowerCase().includes(queryLower));
-      const categoryMatch = item.categories && item.categories.some(cat => cat.toLowerCase().includes(queryLower));
-
-      if (titleMatch) score += 10;
-      if (contentMatch) score += 5;
-      if (tagMatch) score += 3;
-      if (categoryMatch) score += 3;
-
-      if (score > 0) {
-        results.push({
-          item: item,
-          score: 1 - (score / 21), // Normalize score
-          matches: []
-        });
-      }
-    });
-
-    return results.sort((a, b) => a.score - b.score).slice(0, 10);
-  }
-
-  // Display search results
-  function displayResults(results, query) {
-    const searchResults = document.getElementById('search-results');
-
-    if (results.length === 0) {
-      searchResults.innerHTML = `
-        <div class="search-no-results">
-          <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-          <p>No results found for "${escapeHtml(query)}"</p>
-          <p class="search-suggestions">Try different keywords or check spelling</p>
-        </div>
-      `;
-      return;
-    }
-
-    const resultsHtml = results.slice(0, 10).map((result, index) => {
-      const item = result.item;
-      const highlighted = highlightMatches(item, result.matches, query);
-
-      return `
-        <div class="search-result ${index === 0 ? 'active' : ''}" data-url="${item.permalink}">
-          <div class="search-result-header">
-            <h4 class="search-result-title">${highlighted.title}</h4>
-            <span class="search-result-type">${item.section || 'Page'}</span>
-          </div>
-          <p class="search-result-excerpt">${highlighted.excerpt}</p>
-          <div class="search-result-meta">
-            ${item.date ? `<span><svg class="icon" aria-hidden="true"><use href="#i-fas-calendar"></use></svg> ${formatDate(item.date)}</span>` : ''}
-            ${item.tags && item.tags.length > 0 ? `
-              <span class="search-result-tags">
-                ${item.tags.slice(0, 3).map(tag => `<span class="mini-tag">${tag}</span>`).join('')}
-              </span>
-            ` : ''}
-          </div>
-        </div>
-      `;
-    }).join('');
-
-    searchResults.innerHTML = resultsHtml;
-
-    // Add click handlers to results
-    searchResults.querySelectorAll('.search-result').forEach(result => {
-      result.addEventListener('click', function() {
-        window.location.href = this.dataset.url;
-      });
-    });
-  }
-
-  // Highlight search matches
-  function highlightMatches(item, matches, query) {
-    let title = item.title;
-    let excerpt = item.content.substring(0, 200) + '...';
-
-    if (matches && matches.length > 0) {
-      matches.forEach(match => {
-        if (match.key === 'title') {
-          title = highlightText(title, match.value);
-        } else if (match.key === 'content') {
-          // Find relevant excerpt around match
-          const matchIndex = item.content.toLowerCase().indexOf(match.value.toLowerCase());
-          if (matchIndex > -1) {
-            const start = Math.max(0, matchIndex - 50);
-            const end = Math.min(item.content.length, matchIndex + 150);
-            excerpt = '...' + item.content.substring(start, end) + '...';
-            excerpt = highlightText(excerpt, match.value);
+      if (vocabulary.has(word)) take(word, 1);
+      if (word.length > 2) for (const known of vocabulary.keys()) if (known !== word && known.startsWith(word)) take(known, 0.4);
+      if ((guess || !best.size) && word.length > 3 && !vocabulary.has(word)) {
+        const limit = word.length > 7 ? 2 : 1;
+        const used = letters(word);
+        for (const known of vocabulary.keys()) {
+          if (known.length < 4 || Math.abs(known.length - word.length) > limit || differ(used, letters(known)) > 2 * limit) continue;
+          const distance = typos(word, known, limit);
+          if (distance <= limit) {
+            take(known, 0.5 / distance);
+            guessed = true;
           }
         }
-      });
-    } else {
-      // Simple highlight for fallback search
-      title = highlightText(title, query);
-      excerpt = highlightText(excerpt, query);
-    }
-
-    return { title, excerpt };
-  }
-
-  // Highlight text with query
-  function highlightText(text, query) {
-    const regex = new RegExp(`(${escapeRegExp(query)})`, 'gi');
-    return text.replace(regex, '<mark class="search-highlight">$1</mark>');
-  }
-
-  // Navigate search results with keyboard
-  function navigateResults(results, activeResult, direction) {
-    if (results.length === 0) return;
-
-    let index = -1;
-    if (activeResult) {
-      activeResult.classList.remove('active');
-      index = Array.from(results).indexOf(activeResult);
-    }
-
-    if (direction === 'next') {
-      index = (index + 1) % results.length;
-    } else {
-      index = index <= 0 ? results.length - 1 : index - 1;
-    }
-
-    results[index].classList.add('active');
-    results[index].scrollIntoView({ behavior: 'auto', block: 'nearest' });
-  }
-
-  // Open search modal
-  function openSearch() {
-    const searchModal = document.getElementById('search-modal');
-    const searchInput = document.getElementById('search-input');
-
-    if (searchModal && searchInput) {
-      searchModal.classList.add('active');
-      searchInput.focus();
-    }
-  }
-
-  // Utility functions
-  function escapeHtml(text) {
-    const map = {
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#039;'
-    };
-    return text.replace(/[&<>"']/g, m => map[m]);
-  }
-
-  function escapeRegExp(string) {
-    return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-
-  function formatDate(dateString) {
-    const date = new Date(dateString);
-    return date.toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric'
-    });
-  }
-
-  // Instant search widget
-  class InstantSearch {
-    constructor(container) {
-      this.container = container;
-      this.init();
-    }
-
-    init() {
-      this.createWidget();
-      this.attachListeners();
-    }
-
-    createWidget() {
-      this.container.innerHTML = `
-        <div class="instant-search-widget">
-          <div class="instant-search-input-wrapper">
-            <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
-            <input type="text" class="instant-search-input" placeholder="Quick search...">
-            <span class="instant-search-shortcut">⌘K</span>
-          </div>
-          <div class="instant-search-results"></div>
-        </div>
-      `;
-
-      this.input = this.container.querySelector('.instant-search-input');
-      this.results = this.container.querySelector('.instant-search-results');
-    }
-
-    attachListeners() {
-      let debounceTimer;
-
-      this.input.addEventListener('input', (e) => {
-        clearTimeout(debounceTimer);
-        const query = e.target.value.trim();
-
-        if (query.length < 2) {
-          this.results.style.display = 'none';
-          return;
-        }
-
-        debounceTimer = setTimeout(() => {
-          this.performQuickSearch(query);
-        }, 200);
-      });
-
-      this.input.addEventListener('focus', () => {
-        if (this.input.value.length >= 2) {
-          this.results.style.display = 'block';
-        }
-      });
-
-      document.addEventListener('click', (e) => {
-        if (!this.container.contains(e.target)) {
-          this.results.style.display = 'none';
-        }
-      });
-    }
-
-    async performQuickSearch(query) {
-      try {
-        await loadSearchIndex();
-      } catch (error) {
-        this.results.innerHTML = '<div class="search-error">Search unavailable. Please try again.</div>';
-        this.results.style.display = 'block';
-        return;
       }
-      if (this.input.value.trim() !== query) return;
-
-      let results;
-      if (fuse) {
-        results = fuse.search(query).slice(0, 5);
-      } else {
-        results = simpleSearch(query).slice(0, 5);
-      }
-
-      this.displayQuickResults(results, query);
+      return best;
     }
 
-    displayQuickResults(results, query) {
-      if (results.length === 0) {
-        this.results.innerHTML = '<div class="instant-search-empty">No results found</div>';
-      } else {
-        const html = results.map(result => {
-          const item = result.item;
-          return `
-            <a href="${item.permalink}" class="instant-search-item">
-              <div class="instant-search-title">${highlightText(item.title, query)}</div>
-              <div class="instant-search-meta">${item.section || 'Page'}</div>
-            </a>
-          `;
-        }).join('');
-
-        this.results.innerHTML = html;
+    function search(query) {
+      const typed = split(query);
+      const name = typed.join(" ");
+      const asked = [...new Set(typed.filter(word => !skip.has(word)))];
+      const terms = asked.length ? asked : [...new Set(typed)];
+      guessed = false;
+      const gather = guess => {
+        const sums = new Map();
+        for (const found of terms.map(word => lookup(word, guess))) {
+          for (const [number, score] of found) {
+            const sum = sums.get(number) || { hits: 0, score: 0 };
+            sums.set(number, { hits: sum.hits + 1, score: sum.score + score });
+          }
+        }
+        return sums;
+      };
+      let scores = gather(false);
+      // "dark mater" could be the start of "material". When few pages have every word, try other spellings too.
+      if ([...scores.values()].filter(sum => sum.hits === terms.length).length < 3 && terms.some(word => !vocabulary.has(word))) {
+        scores = gather(true);
       }
-
-      this.results.style.display = 'block';
+      names.forEach((title, number) => { if (title === name && !scores.has(number)) scores.set(number, { hits: terms.length, score: 0 }); });
+      const hits = Math.max(0, ...[...scores.values()].map(sum => sum.hits));
+      const ranked = [];
+      for (const [number, sum] of scores) {
+        if (sum.hits < hits) continue;
+        const page = pages[number];
+        const title = new Set(titles[number]);
+        const share = terms.filter(word => title.has(word)).length / Math.max(1, [...title].filter(word => !skip.has(word)).length);
+        const within = text => typed.length > 1 && ` ${text} `.includes(` ${name} `);
+        const phrase = within(names[number]) ? 1 : within(summaries[number]) || tags[number].has(name) ? 0.5 : 0;
+        const { weight = 1, notes = false } = sections[page.section] || {};
+        const score = sum.score * (1 + share + phrase) * weight + (names[number] === name ? 1000 * weight : 0);
+        // A note on someone else's work goes with the notes, unless the reader named it.
+        ranked.push({ page, score, note: notes && share < 1, key: page.parent ? page.permalink : names[number] });
+      }
+      ranked.sort((a, b) => b.score - a.score || (b.page.date || "").localeCompare(a.page.date || ""));
+      const group = found => {
+        // A book can have its own page, a project page and a paper. Show the best and link the rest beside it.
+        const groups = new Map();
+        for (const { page, key } of found) {
+          if (groups.has(key)) groups.get(key).also.push(page);
+          else groups.set(key, { page, also: [] });
+        }
+        return [...groups.values()];
+      };
+      const own = ranked.filter(found => !found.note);
+      return { results: group(own), notes: group(ranked.filter(found => found.note && !own.some(o => o.key === found.key))),
+        every: hits >= terms.length, guessed };
     }
+    return { search, addWords };
   }
 
-  // Initialize instant search widgets
-  document.addEventListener('DOMContentLoaded', () => {
-    const instantSearchContainers = document.querySelectorAll('.instant-search-container');
-    instantSearchContainers.forEach(container => {
-      new InstantSearch(container);
-    });
-  });
-
-  // Export for use in other scripts
-  window.siteSearch = {
-    openSearch,
-    performSearch,
-    InstantSearch
+  const read = async url => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+    return response.json();
   };
+
+  const escapeHtml = text => String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+  // Mark the words the reader typed, including the longer words they begin.
+  function mark(text, terms) {
+    return escapeHtml(text).replace(/&#\d+;|[\p{L}\p{N}]+/gu, word =>
+      word[0] !== "&" && split(word).some(w => terms.some(term => w === term || (term.length > 2 && w.startsWith(term))))
+        ? `<mark>${word}</mark>` : word);
+  }
+
+  let sections = {};
+  const label = page => [sections[page.section]?.title || "Page", page.parent].filter(Boolean).join(" › ");
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" });
+
+  function row({ page, also }, terms) {
+    // Notes carry the date they were imported, which says nothing about the work.
+    const dated = page.date && !sections[page.section]?.notes;
+    const facts = [escapeHtml(label(page)), dated && `<time datetime="${page.date}">${day.format(new Date(page.date))}</time>`,
+      page.history && `<a href="${escapeHtml(page.history[0])}">How this changed</a>`].filter(Boolean);
+    const rest = also.map(other => `<a href="${escapeHtml(other.permalink)}">${escapeHtml(label(other))}</a>`);
+    return `<li><h2><a class="search-hit" href="${escapeHtml(page.permalink)}">${mark(page.title, terms)}</a></h2>
+      ${page.description ? `<p>${mark(page.description, terms)}</p>` : ""}
+      <p class="search-facts">${facts.join(" · ")}${rest.length ? ` · Also in ${rest.join(", ")}` : ""}</p></li>`;
+  }
+
+  let ready = null, current = null, complete = false, shown = STEP;
+  function load() {
+    ready ??= read(PAGES).then(data => {
+      sections = data.sections;
+      current = engine(data);
+      read(WORDS).then(body => { complete = current.addWords(body); }).catch(() => { complete = false; }).then(() => {
+        const input = document.getElementById("search-input");
+        if (!complete || !(input?.value.trim().length > 1)) return;
+        // A reader may already be in the list. Refresh it under them and keep their place.
+        const held = document.activeElement?.closest("#search-results a")?.getAttribute("href");
+        performSearch(input.value.trim()).then(() => {
+          const links = [...document.querySelectorAll("#search-results a")];
+          if (held) (links.find(link => link.getAttribute("href") === held) || links[0])?.focus();
+        });
+      });
+    }).catch(error => { ready = null; throw error; });
+    return ready;
+  }
+
+  let version = 0;
+  async function performSearch(query) {
+    const asked = ++version;
+    const list = document.getElementById("search-results");
+    const status = document.getElementById("search-status");
+    const more = document.getElementById("search-more");
+    try {
+      await load();
+    } catch {
+      if (asked === version) status.textContent = "Search did not load. Check your connection and try again.";
+      return;
+    }
+    if (asked !== version) return;
+    const found = current.search(query);
+    const results = found.results.length ? found.results : found.notes;
+    const terms = split(query);
+    list.innerHTML = results.slice(0, shown).map(result => row(result, terms)).join("");
+    more.hidden = results.length <= shown;
+    const notes = document.getElementById("search-notes");
+    notes.hidden = !found.notes.length || results === found.notes;
+    notes.querySelector("summary").textContent = `${found.notes.length} reading ${found.notes.length === 1 ? "note" : "notes"} and tag pages also match`;
+    notes.querySelector("ol").innerHTML = found.notes.map(note => row(note, terms)).join("");
+    const count = found.guessed
+      ? `No exact match for that spelling. ${results.length === 1 ? "1 page comes" : `${results.length} pages come`} close`
+      : `${results.length} ${results.length === 1 ? "page matches" : "pages match"}`;
+    if (!results.length) status.textContent = "Nothing matches. Try fewer words, or browse the archive and tags below.";
+    else if (!found.every) status.textContent = `No page has all of those words. ${results.length === 1 ? "1 page comes" : `${results.length} pages come`} closest.`;
+    else status.textContent = results.length > shown ? `${count}. Showing the first ${shown}.` : `${count}.`;
+  }
+
+  function start() {
+    const input = document.getElementById("search-input");
+    const list = document.getElementById("search-results");
+    const more = document.getElementById("search-more");
+    const status = document.getElementById("search-status");
+    if (!input || !list) return;
+    let timer;
+
+    function run() {
+      clearTimeout(timer);
+      const query = input.value.trim();
+      shown = STEP;
+      const url = new URL(window.location.href);
+      if (query) url.searchParams.set("q", query); else url.searchParams.delete("q");
+      window.history.replaceState({}, "", url);
+      if (query.length > 1) return performSearch(query);
+      version++;
+      list.innerHTML = "";
+      more.hidden = document.getElementById("search-notes").hidden = true;
+      status.textContent = "Type at least two characters.";
+    }
+    input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 150); });
+    input.form?.addEventListener("submit", event => { event.preventDefault(); run(); });
+    more.addEventListener("click", async () => {
+      const next = shown;
+      shown += STEP;
+      await performSearch(input.value.trim());
+      list.querySelectorAll(".search-hit")[next]?.focus();
+    });
+    // Tab reaches every result. The arrow keys are a shortcut through the same links.
+    document.addEventListener("keydown", event => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const stops = [input, ...list.querySelectorAll(".search-hit")];
+      const at = stops.indexOf(document.activeElement);
+      if (at < 0 || stops.length < 2) return;
+      event.preventDefault();
+      stops[Math.min(stops.length - 1, Math.max(0, at + (event.key === "ArrowDown" ? 1 : -1)))].focus();
+    });
+    const asked = new URLSearchParams(window.location.search).get("q");
+    if (asked) input.value = asked;
+    load().catch(() => {});
+    if (input.value.trim().length > 1) performSearch(input.value.trim());
+  }
+
+  window.siteSearch = { engine, performSearch };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
 })();
-
-// Add search widget styles
-const searchStyles = document.createElement('style');
-searchStyles.textContent = `
-  .instant-search-widget {
-    position: relative;
-    width: 100%;
-    max-width: 400px;
-  }
-
-  .instant-search-input-wrapper {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-
-  .instant-search-input-wrapper i {
-    position: absolute;
-    left: 12px;
-    color: var(--text-tertiary);
-  }
-
-  .instant-search-input {
-    width: 100%;
-    padding: var(--space-sm) var(--space-md) var(--space-sm) 40px;
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-md);
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font-size: 0.95rem;
-    outline: none;
-    transition: all var(--transition-base);
-  }
-
-  .instant-search-input:focus {
-    border-color: var(--accent-purple);
-    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
-  }
-
-  .instant-search-shortcut {
-    position: absolute;
-    right: 12px;
-    padding: 2px 6px;
-    background: var(--bg-secondary);
-    border-radius: var(--radius-sm);
-    font-size: 0.75rem;
-    color: var(--text-tertiary);
-  }
-
-  .instant-search-results {
-    position: absolute;
-    top: calc(100% + 8px);
-    left: 0;
-    right: 0;
-    background: var(--bg-primary);
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow-lg);
-    display: none;
-    z-index: var(--z-dropdown);
-    max-height: 400px;
-    overflow-y: auto;
-  }
-
-  .instant-search-item {
-    display: block;
-    padding: var(--space-sm) var(--space-md);
-    text-decoration: none;
-    transition: background var(--transition-base);
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .instant-search-item:last-child {
-    border-bottom: none;
-  }
-
-  .instant-search-item:hover {
-    background: var(--bg-secondary);
-  }
-
-  .instant-search-title {
-    color: var(--text-primary);
-    font-weight: 600;
-    margin-bottom: 2px;
-  }
-
-  .instant-search-meta {
-    color: var(--text-tertiary);
-    font-size: 0.813rem;
-  }
-
-  .instant-search-empty {
-    padding: var(--space-md);
-    text-align: center;
-    color: var(--text-tertiary);
-  }
-
-  .search-loading {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: var(--space-xl);
-    color: var(--text-tertiary);
-  }
-
-  .search-no-results {
-    text-align: center;
-    padding: var(--space-2xl);
-    color: var(--text-tertiary);
-  }
-
-  .search-no-results i {
-    font-size: 3rem;
-    margin-bottom: var(--space-lg);
-    opacity: 0.5;
-  }
-
-  .search-suggestions {
-    font-size: 0.875rem;
-    margin-top: var(--space-sm);
-  }
-
-  .mini-tag {
-    display: inline-block;
-    padding: 2px 6px;
-    background: var(--bg-secondary);
-    border-radius: var(--radius-sm);
-    font-size: 0.75rem;
-    margin-left: 4px;
-  }
-
-  mark.search-highlight {
-    background: rgba(99, 102, 241, 0.2);
-    color: var(--accent-purple);
-    padding: 0 2px;
-    border-radius: 2px;
-  }
-`;
-
-document.head.appendChild(searchStyles);

@@ -1,14 +1,29 @@
 // Reading Progress Bar
-// Shows a thin progress indicator at the top of the page as user scrolls
+// Shows how much of the article's own text has gone by. What follows it doesn't count.
 
 (function() {
   'use strict';
 
-  // Only show on post pages
-  const isPostPage = document.body.classList.contains('type-post') ||
-                     document.querySelector('article.single-post');
+  // Opt-out hook on <html>, <body>, <main>, or the target <article>
+  if (document.documentElement.hasAttribute('data-no-progress') ||
+      document.body.hasAttribute('data-no-progress')) {
+    return;
+  }
 
-  if (!isPostPage) return;
+  const mainEl = document.querySelector('main');
+  if (mainEl && mainEl.hasAttribute('data-no-progress')) return;
+
+  const targetArticle = document.querySelector('article.single-post') ||
+                        document.querySelector('main article');
+  if (targetArticle && targetArticle.hasAttribute('data-no-progress')) return;
+
+  // A page of cards has several articles and nothing to measure.
+  const text = document.querySelector('main [itemprop="articleBody"], main article > .content') ||
+               (document.querySelectorAll('main article').length === 1 ? targetArticle : null);
+  if (!text) return;
+
+  // Avoid duplicate injection if script is included twice
+  if (document.getElementById('reading-progress')) return;
 
   // Create progress bar element
   const progressBar = document.createElement('div');
@@ -17,6 +32,7 @@
   progressBar.setAttribute('aria-label', 'Reading progress');
   progressBar.setAttribute('aria-valuemin', '0');
   progressBar.setAttribute('aria-valuemax', '100');
+  progressBar.setAttribute('aria-valuenow', '0');
 
   // Style the progress bar
   const style = document.createElement('style');
@@ -26,15 +42,10 @@
       top: 0;
       left: 0;
       height: 3px;
-      background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+      background: var(--mf-accent, #075e61);
       width: 0%;
       z-index: 9999;
       transition: width 0.1s ease-out;
-      box-shadow: 0 1px 3px rgba(102, 126, 234, 0.3);
-    }
-
-    #reading-progress.complete {
-      background: linear-gradient(90deg, #10b981 0%, #059669 100%);
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -49,19 +60,13 @@
 
   // Update progress on scroll
   function updateProgress() {
-    const scrollTop = window.scrollY || document.documentElement.scrollTop;
-    const docHeight = document.documentElement.scrollHeight - document.documentElement.clientHeight;
-    const scrollPercent = (scrollTop / docHeight) * 100;
+    const box = text.getBoundingClientRect();
+    const distance = box.height - window.innerHeight;
+    const read = distance > 0 ? -box.top / distance : Number(box.bottom <= window.innerHeight);
+    const scrollPercent = Math.min(100, Math.max(0, read * 100));
 
     progressBar.style.width = scrollPercent + '%';
     progressBar.setAttribute('aria-valuenow', Math.round(scrollPercent));
-
-    // Add 'complete' class when at bottom
-    if (scrollPercent >= 99) {
-      progressBar.classList.add('complete');
-    } else {
-      progressBar.classList.remove('complete');
-    }
   }
 
   // Throttle scroll events for performance

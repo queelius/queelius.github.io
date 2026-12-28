@@ -216,6 +216,8 @@ async function loadAll() {
     );
     els.ui.hidden = false;
     els.loadBtn.hidden = true;
+    if (!els.input.value) els.input.value = "This is why";
+    renderMatch(els.input.value);
     els.input.focus();
   } catch (err) {
     console.error(err);
@@ -278,4 +280,4 @@ els.tempInput.addEventListener("input", () => {
 els.generate.addEventListener("click", generateLoop);
 els.stop.addEventListener("click", stopGenerate);
 
-setStatus("Click Load to fetch the corpus, suffix array, and tokenizer (~6 MB).", "idle");
+setStatus("The first start downloads about 6 MB.", "idle");

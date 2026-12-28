@@ -8,15 +8,7 @@
  * duplicate Web Vitals PerformanceObservers). This file keeps the union of
  * distinct behavior and removes the true duplicates. See git history for the
  * two originals.
- *
- * One thing that looked like a duplicate but was not: performance-
- * enhancements.js's initReadingProgress() built the .reading-progress
- * element used sitewide by static/js/modern-interactions.js's scroll
- * handler (loaded on every page via baseof.html). That is a different bar
- * from the post-only #reading-progress element created by the dedicated
- * static/js/reading-progress.js. Element creation is restored below
- * (initReadingProgressBar), without its own scroll handler, since
- * modern-interactions.js already owns one.
+ * reading-progress.js owns the one progress bar, which measures the article.
  */
 
 (function() {
@@ -146,9 +138,11 @@
    */
   function initLinkPrefetching() {
     const prefetchedUrls = new Set();
+    // Ordinary pages only. A PDF or a whole book under /latex/ can be megabytes, so it waits for a click.
+    const isPage = (url) => /^(?!\/latex\/).*(\/|\.html)$/.test(new URL(url, location.href).pathname);
 
     function prefetchLink(url) {
-      if (!url || prefetchedUrls.has(url)) return;
+      if (!url || prefetchedUrls.has(url) || !isPage(url)) return;
       const link = document.createElement('link');
       link.rel = 'prefetch';
       link.href = url;
@@ -181,32 +175,6 @@
     }
 
     return prefetchLink;
-  }
-
-  // ============================================
-  // Sitewide Reading Progress Bar (element creation only)
-  // ============================================
-
-  /**
-   * Creates the .reading-progress element that modern-interactions.js's
-   * updateReadingProgress() looks up on every scroll and resizes via
-   * style.width. Styled by the .reading-progress rule in
-   * assets/css/micro-interactions.css. This function only creates the
-   * element, once, if it is not already present; it deliberately does not
-   * attach a scroll listener of its own, since modern-interactions.js
-   * already updates this element on scroll and a second handler here would
-   * just do duplicate work on every scroll event.
-   */
-  function initReadingProgressBar() {
-    if (document.querySelector('.reading-progress')) return;
-
-    const progressBar = document.createElement('div');
-    progressBar.className = 'reading-progress';
-    progressBar.setAttribute('role', 'progressbar');
-    progressBar.setAttribute('aria-label', 'Reading progress');
-    progressBar.setAttribute('aria-valuemin', '0');
-    progressBar.setAttribute('aria-valuemax', '100');
-    document.body.appendChild(progressBar);
   }
 
   // ============================================
@@ -419,7 +387,6 @@
     preloadCriticalImages();
 
     const runDomReady = () => {
-      initReadingProgressBar();
       lazyLoadImages();
       preventLayoutShift();
       initIntersectionAnimations();
