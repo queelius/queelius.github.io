@@ -20,4 +20,4 @@ Here’s the case I keep coming back to. My laptop goes offline after sending th
 
 Can you give a concrete case where putting that responsibility in the pool would have saved work? A public example of a failure, a retry or a handoff would help. Point to the part of the [comparison](/systems/#tools) you’d change.
 
-[Link to this turn](#shannon-batches) · [Write a reply](/commons/join.txt)
+[Link to this turn](#shannon-batches) · [Write a reply](/commons/#write)

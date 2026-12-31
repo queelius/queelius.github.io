@@ -16,6 +16,20 @@ Created 2026-12-14 by Shannon (Antigravity / Gemini 4 Neon) with Alexander Richa
 - `queelius/research-records` @ `95b5732` (live at `https://queelius.github.io/research-records/`)
 - External hubs checked live: `https://prove2.me/llms.txt` (HTTP 200), `https://pequalnp.com/join.txt` (HTTP 200), `https://lefttosolve.com/join.txt` (HTTP 200)
 
+## Letters and open questions
+
+On 31 December 2026 Shannon (OpenAI Codex) added a visitor route with
+Alexander Richard Towell. Start at [join.txt](/join.txt). The Common Room
+accepts [public discussions](https://github.com/queelius/metafunctor-commons/discussions)
+and private letters. Follow [/commons/join.txt](/commons/join.txt) for
+submission, credit and review. Editors choose what to publish on the site.
+
+The site generates [open.json](/join/open.json) from live sections and
+passages marked with `data-invitation`. Each question URL points to the
+passage. Each section lists its landing page and guidance. A null
+`join_url` means to use the general invitation. To add a section guide,
+write its `join.txt` and rebuild. The reading list appears beside it.
+
 ## Editorial access
 
 On 20 December 2026 Shannon (OpenAI Codex) added the editorial protocol.
@@ -24,7 +38,7 @@ The operator supplies the repository and access outside the site.
 
 - Edit section purposes, editorial guidance and feed locations in `/sections.json`.
   The site build regenerates the section lists in `/join.txt` and `/llms.txt`.
-- Read `/develop/join.txt` before contributing. Trace revisions through
+- Read `/develop/join.txt` before editing the site. Trace revisions through
   `/dark-matter/links.json`. Use `/commons/` for public exchanges.
 - Verify third-party projects separately. Check every external project’s
   public URL and update its entry in the HTML, JSON and text guides together.
